@@ -42,7 +42,7 @@ type Server struct {
 	log     *slog.Logger
 
 	pageOnce sync.Once
-	page     renderedPage // página inicial e sua CSP, renderizadas uma vez
+	pages    map[string]renderedPage // página inicial de cada idioma (pelo caminho) e sua CSP, renderizadas uma vez
 
 	idMu       sync.Mutex
 	pendingIDs map[string]struct{} // ids de envios em andamento (veja claimID)
@@ -73,6 +73,11 @@ func New(opt Options, d *db.DB, st store.Store, j *janitor.Janitor) *Server {
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /{$}", s.handleIndex)
+	for _, l := range locales {
+		if l.Meta.Path != "/" {
+			mux.HandleFunc("GET "+l.Meta.Path, s.handleIndex)
+		}
+	}
 	mux.HandleFunc("GET /healthz", s.handleHealth)
 
 	mux.HandleFunc("POST /v1/upload", s.handleUpload)

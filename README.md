@@ -118,7 +118,8 @@ curl -H "$ADM" -X DELETE https://vkdl.link/v1/files/<id>
 
 ### Outros
 
-- `GET /` página explicativa (pt-BR e inglês).
+- `GET /` página explicativa e de envio em pt-BR; `/en`, `/es`, `/fr`, `/de` e `/zh` nos outros idiomas.
+  Os textos ficam em `internal/server/locales/<idioma>.json` (um teste garante que todos têm as mesmas chaves).
 - `GET /healthz` → `{"status":"ok"}` (verifica o banco).
 - CORS `Access-Control-Allow-Origin: *` nos arquivos e em `/v1/upload` (com preflight `OPTIONS`).
 

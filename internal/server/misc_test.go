@@ -34,18 +34,25 @@ func TestIndexPage(t *testing.T) {
 	body := readAll(t, resp.Body)
 	page := string(body)
 	for _, s := range []string{
-		`<html lang="pt-BR">`, "Compartilhe imagens com", "Share images with",
+		`<html lang="pt-BR">`, "Compartilhe imagens com",
 		"https://vkdl.test/v1/upload", "AGPL-3.0", "https://github.com/vkdprojects/vkdl.link",
 		"https://github.com/FabioHAraujo/Recortei", "prefers-color-scheme",
-		"não têm prazo garantido", "no guaranteed retention", "mais antigas são apagadas primeiro",
-		"Não guardamos o seu IP", "Para desenvolvedores", "X-Delete-Token", `type="file"`,
+		"não têm prazo garantido", "mais antigas são apagadas primeiro",
+		"Não guardamos o seu IP", "Para devs", "Para IAs", "X-Delete-Token", `type="file"`,
+		`role="tablist"`, `id="ai-snippet"`, "# Sharing images with vkdl.link",
+		`<link rel="canonical" href="https://vkdl.test/">`,
+		`<link rel="alternate" hreflang="x-default" href="https://vkdl.test/">`,
 	} {
 		if !strings.Contains(page, s) {
 			t.Errorf("página sem %q", s)
 		}
 	}
+	// "/" é só pt-BR: os outros idiomas ficam nos seus caminhos
+	if strings.Contains(page, "Share images with") {
+		t.Error("página em pt-BR com texto em inglês")
+	}
 	// o limite vem da configuração (1 MB no ambiente de teste), legível e em bytes para o script
-	if !strings.Contains(page, "até 1 MB") || !strings.Contains(page, `data-max-bytes="1048576"`) {
+	if !strings.Contains(page, "até 1 MB") || !strings.Contains(page, `data-max-bytes="1048576"`) || !strings.Contains(page, "up to 1 MB. The type") {
 		t.Error("página sem o tamanho máximo da configuração")
 	}
 	// autocontida: nada carregado de fora e nada de HTML montado com dados
@@ -54,42 +61,13 @@ func TestIndexPage(t *testing.T) {
 			t.Errorf("página contém %q", s)
 		}
 	}
-	// pt-BR vem antes do inglês
-	if strings.Index(page, "Compartilhe imagens") > strings.Index(page, "Share images") {
-		t.Error("pt-BR devia vir primeiro")
+	// só "/" redireciona para o idioma salvo; as outras páginas não têm esse script
+	if !strings.Contains(page, `localStorage.getItem("vkdl-lang")]`) {
+		t.Error("\"/\" sem o redirecionamento para o idioma escolhido")
 	}
 
-	// CSP: só os blocos inline desta página, pelo hash, sem 'unsafe-inline'
 	csp := resp.Header.Get("Content-Security-Policy")
-	for _, s := range []string{"default-src 'none'", "connect-src 'self'", "frame-ancestors 'none'", "base-uri 'none'"} {
-		if !strings.Contains(csp, s) {
-			t.Errorf("CSP sem %q: %s", s, csp)
-		}
-	}
-	if strings.Contains(csp, "unsafe-") {
-		t.Errorf("CSP afrouxada: %s", csp)
-	}
-	for _, tag := range []string{"script", "style"} {
-		blocks := regexp.MustCompile(`(?s)<`+tag+`>(.*?)</`+tag+`>`).FindAllSubmatch(body, -1)
-		if len(blocks) == 0 {
-			t.Fatalf("página sem <%s>", tag)
-		}
-		var want []string
-		for _, b := range blocks {
-			sum := sha256.Sum256(b[1])
-			want = append(want, "'sha256-"+base64.StdEncoding.EncodeToString(sum[:])+"'")
-		}
-		if d := tag + "-src " + strings.Join(want, " ") + ";"; !strings.Contains(csp, d) {
-			t.Errorf("CSP sem %q: %s", d, csp)
-		}
-	}
-	// todo bloco com atributos ficaria fora da política
-	if regexp.MustCompile(`<(script|style)\s`).Match(body) {
-		t.Error("<script>/<style> com atributos não entram no hash da CSP")
-	}
-	if regexp.MustCompile(`\son[a-z]+=|\sstyle=`).Match(body) {
-		t.Error("atributos on*/style= são bloqueados pela CSP")
-	}
+	checkPageCSP(t, "/", body, csp)
 
 	head := e.do("HEAD", "/", nil, nil)
 	expectStatus(t, head, http.StatusOK)
@@ -98,13 +76,149 @@ func TestIndexPage(t *testing.T) {
 	}
 }
 
+// checkPageCSP confere a CSP de uma página: só os blocos inline dela, pelo hash, sem 'unsafe-inline'.
+func checkPageCSP(t *testing.T, path string, body []byte, csp string) {
+	t.Helper()
+	for _, s := range []string{"default-src 'none'", "connect-src 'self'", "frame-ancestors 'none'", "base-uri 'none'"} {
+		if !strings.Contains(csp, s) {
+			t.Errorf("%s: CSP sem %q: %s", path, s, csp)
+		}
+	}
+	if strings.Contains(csp, "unsafe-") {
+		t.Errorf("%s: CSP afrouxada: %s", path, csp)
+	}
+	for _, tag := range []string{"script", "style"} {
+		blocks := regexp.MustCompile(`(?s)<`+tag+`>(.*?)</`+tag+`>`).FindAllSubmatch(body, -1)
+		if len(blocks) == 0 {
+			t.Fatalf("%s: página sem <%s>", path, tag)
+		}
+		var want []string
+		for _, b := range blocks {
+			sum := sha256.Sum256(b[1])
+			want = append(want, "'sha256-"+base64.StdEncoding.EncodeToString(sum[:])+"'")
+		}
+		if d := tag + "-src " + strings.Join(want, " ") + ";"; !strings.Contains(csp, d) {
+			t.Errorf("%s: CSP sem %q: %s", path, d, csp)
+		}
+	}
+	// todo bloco com atributos ficaria fora da política
+	if regexp.MustCompile(`<(script|style)\s`).Match(body) {
+		t.Errorf("%s: <script>/<style> com atributos não entram no hash da CSP", path)
+	}
+	if regexp.MustCompile(`\son[a-z]+=|\sstyle=`).Match(body) {
+		t.Errorf("%s: atributos on*/style= são bloqueados pela CSP", path)
+	}
+}
+
+func TestIndexPageLocales(t *testing.T) {
+	e := newEnv(t)
+	want := map[string][2]string{ // caminho → {lang, um texto da página}
+		"/en": {"en", "Share images with <em>a link</em>."},
+		"/es": {"es", "Comparte imágenes con <em>un enlace</em>."},
+		"/fr": {"fr", "Partagez des images avec <em>un lien</em>."},
+		"/de": {"de", "Bilder teilen mit <em>einem Link</em>."},
+		"/zh": {"zh-CN", "用<em>一个链接</em>分享图片。"},
+	}
+	if len(want)+1 != len(locales) {
+		t.Fatalf("%d idiomas, o teste conhece %d", len(locales), len(want)+1)
+	}
+	for path, w := range want {
+		resp := e.do("GET", path, nil, nil)
+		expectStatus(t, resp, http.StatusOK)
+		body := readAll(t, resp.Body)
+		page := string(body)
+		for _, s := range []string{
+			`<html lang="` + w[0] + `">`, w[1],
+			`<link rel="canonical" href="https://vkdl.test` + path + `">`,
+			`hreflang="pt-BR" href="https://vkdl.test/"`,
+			`aria-current="page">`, "https://vkdl.test/v1/upload", `id="ai-snippet"`,
+		} {
+			if !strings.Contains(page, s) {
+				t.Errorf("%s sem %q", path, s)
+			}
+		}
+		if strings.Contains(page, "Compartilhe imagens") {
+			t.Errorf("%s com texto em pt-BR", path)
+		}
+		if strings.Contains(page, `localStorage.getItem("vkdl-lang")]`) {
+			t.Errorf("%s não devia redirecionar pelo idioma salvo", path)
+		}
+		checkPageCSP(t, path, body, resp.Header.Get("Content-Security-Policy"))
+	}
+	// caminhos de idioma não engolem ids de arquivo nem viram outra coisa
+	expectStatus(t, e.do("GET", "/en/", nil, nil), http.StatusNotFound)
+	expectStatus(t, e.do("GET", "/it", nil, nil), http.StatusNotFound)
+}
+
+// Todo idioma tem exatamente as chaves do pt-BR, nada vazio, e os mesmos marcadores.
+func TestLocalesComplete(t *testing.T) {
+	var base *locale
+	for _, l := range locales {
+		if l.Code == "pt" {
+			base = l
+		}
+	}
+	if base == nil || locales[0] != base || base.Meta.Path != "/" {
+		t.Fatal("pt-BR devia ser o primeiro idioma, em \"/\"")
+	}
+	flat := func(l *locale) map[string]string {
+		m := map[string]string{}
+		for k, v := range l.Page {
+			m["page."+k] = v
+		}
+		var walk func(prefix string, v any)
+		walk = func(prefix string, v any) {
+			switch x := v.(type) {
+			case map[string]any:
+				for k, vv := range x {
+					walk(prefix+"."+k, vv)
+				}
+			case string:
+				m[prefix] = x
+			default:
+				t.Errorf("%s: %s não é texto", l.Code, prefix)
+			}
+		}
+		walk("js", l.JS)
+		return m
+	}
+	marks := regexp.MustCompile(`\{\w+\}|<[a-z]+`)
+	want := flat(base)
+	paths := map[string]bool{}
+	for _, l := range locales {
+		if l.Meta.Tag == "" || l.Meta.Name == "" || l.Meta.Suggest == "" || !strings.HasPrefix(l.Meta.Path, "/") || paths[l.Meta.Path] {
+			t.Errorf("%s: meta incompleta ou caminho repetido: %+v", l.Code, l.Meta)
+		}
+		paths[l.Meta.Path] = true
+		got := flat(l)
+		for k, v := range want {
+			g, ok := got[k]
+			if !ok || strings.TrimSpace(g) == "" {
+				t.Errorf("%s: falta %s", l.Code, k)
+				continue
+			}
+			if a, b := strings.Join(marks.FindAllString(v, -1), " "), strings.Join(marks.FindAllString(g, -1), " "); a != b {
+				t.Errorf("%s: %s com marcadores %q, pt-BR tem %q", l.Code, k, b, a)
+			}
+		}
+		for k := range got {
+			if _, ok := want[k]; !ok {
+				t.Errorf("%s: chave sobrando %s", l.Code, k)
+			}
+		}
+	}
+}
+
 func TestIndexPageMaxUploadFromConfig(t *testing.T) {
 	e := newEnv(t, func(o *Options, _ *janitor.Janitor) { o.MaxUpload = 20 << 20 })
 	page := string(readAll(t, e.do("GET", "/", nil, nil).Body))
-	for _, s := range []string{"até 20 MB", "up to 20 MB", `data-max-bytes="20971520"`} {
+	for _, s := range []string{"até 20 MB", `data-max-bytes="20971520"`} {
 		if !strings.Contains(page, s) {
 			t.Errorf("página sem %q", s)
 		}
+	}
+	if page := string(readAll(t, e.do("GET", "/en", nil, nil).Body)); !strings.Contains(page, "up to 20 MB") {
+		t.Error("/en sem o tamanho máximo da configuração")
 	}
 }
 

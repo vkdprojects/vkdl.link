@@ -30,18 +30,31 @@ type renderedPage struct {
 	csp  string
 }
 
-func (s *Server) renderPage() renderedPage {
-	var buf bytes.Buffer
-	err := pageTmpl.Execute(&buf, map[string]any{
-		"BaseURL":   s.opt.BaseURL,
-		"MaxUpload": humanBytes(s.opt.MaxUpload),
-		"MaxBytes":  s.opt.MaxUpload,
-	})
-	if err != nil {
-		panic(err) // template embutido: só falha por erro de programação
+// renderPages renderiza a página inicial em cada idioma, indexada pelo caminho.
+func (s *Server) renderPages() map[string]renderedPage {
+	suggest := make(map[string]map[string]string, len(locales))
+	for _, l := range locales {
+		suggest[l.Code] = map[string]string{"text": l.Meta.Suggest, "tag": l.Meta.Tag, "path": l.Meta.Path}
 	}
-	body := buf.Bytes()
-	return renderedPage{body: body, csp: pageCSP(body)}
+	out := make(map[string]renderedPage, len(locales))
+	for _, l := range locales {
+		var buf bytes.Buffer
+		err := pageTmpl.Execute(&buf, pageData{
+			BaseURL:   s.opt.BaseURL,
+			MaxUpload: humanBytes(s.opt.MaxUpload),
+			MaxBytes:  s.opt.MaxUpload,
+			Loc:       l,
+			Locales:   locales,
+			Paths:     localePaths(),
+			Suggest:   suggest,
+		})
+		if err != nil {
+			panic(err) // template e textos embutidos: só falha por erro de programação
+		}
+		body := buf.Bytes()
+		out[l.Meta.Path] = renderedPage{body: body, csp: pageCSP(body)}
+	}
+	return out
 }
 
 // pageCSP monta a CSP com o hash SHA-256 de cada <script> e <style> inline da
@@ -80,13 +93,18 @@ func inlineHashes(page []byte, tag string) []string {
 }
 
 func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
-	s.pageOnce.Do(func() { s.page = s.renderPage() })
+	s.pageOnce.Do(func() { s.pages = s.renderPages() })
+	page, ok := s.pages[r.URL.Path]
+	if !ok {
+		writeError(w, http.StatusNotFound, "not_found", "Rota não encontrada.")
+		return
+	}
 	h := w.Header()
 	h.Set("Content-Type", "text/html; charset=utf-8")
-	h.Set("Content-Security-Policy", s.page.csp)
+	h.Set("Content-Security-Policy", page.csp)
 	h.Set("X-Content-Type-Options", "nosniff")
 	h.Set("Referrer-Policy", "no-referrer")
 	h.Set("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
 	h.Set("Cache-Control", "public, max-age=300")
-	w.Write(s.page.body)
+	w.Write(page.body)
 }
