@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/vkdprojects/vkdl.link/internal/db"
+	"github.com/vkdprojects/vkdl.link/internal/db/dbtest"
 	"github.com/vkdprojects/vkdl.link/internal/store"
 )
 
@@ -23,11 +24,7 @@ type fixture struct {
 func newFixture(t *testing.T, maxStorage int64) *fixture {
 	t.Helper()
 	dir := t.TempDir()
-	d, err := db.Open(filepath.Join(dir, "t.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { d.Close() })
+	d := dbtest.Open(t)
 	st, _ := store.NewFS(filepath.Join(dir, "files"))
 	now := time.Now()
 	f := &fixture{db: d, st: st, now: now}

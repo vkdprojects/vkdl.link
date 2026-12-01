@@ -2,6 +2,7 @@ package server
 
 import (
 	"net/http"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -126,6 +127,73 @@ func TestAdminStats(t *testing.T) {
 	for k, v := range want {
 		if m[k] != v {
 			t.Errorf("%s = %v, quero %v", k, m[k], v)
+		}
+	}
+}
+
+func TestSponsorKey(t *testing.T) {
+	img := pngBytes(t)
+	size := int64(len(img))
+	// orçamento para 5 arquivos: os anônimos de depois forçam despejo
+	e := newEnv(t, func(_ *Options, j *janitor.Janitor) { j.MaxStorage = 5 * size })
+	admin := map[string]string{"Authorization": "Bearer " + testAdmin}
+
+	for _, bad := range []string{`{"name":"x","sponsor":true,"retention_days":30}`, `{"name":"x","quota_bytes":-1}`} {
+		expectStatus(t, e.do("POST", "/v1/admin/keys", strings.NewReader(bad), admin), http.StatusBadRequest)
+	}
+
+	// padrão: para sempre, cota de 200 GB
+	resp := e.do("POST", "/v1/admin/keys", strings.NewReader(`{"name":"apoiador padrão","sponsor":true}`), admin)
+	expectStatus(t, resp, http.StatusCreated)
+	m := decodeJSON(t, resp.Body)
+	if m["sponsor"] != true || m["retention_days"] != float64(0) || m["quota_bytes"] != float64(SponsorQuota) {
+		t.Fatalf("apoiador padrão = %v", m)
+	}
+
+	// cota para dois arquivos (e um pouco), para testar o limite
+	resp = e.do("POST", "/v1/admin/keys", strings.NewReader(`{"name":"apoiador","sponsor":true,"quota_bytes":`+strconv.FormatInt(2*size+10, 10)+`}`), admin)
+	expectStatus(t, resp, http.StatusCreated)
+	m = decodeJSON(t, resp.Body)
+	keyID := m["id"].(string)
+	auth := map[string]string{"Authorization": "Bearer " + m["key"].(string)}
+
+	var kept []uploadResult
+	for range 2 {
+		up, r := e.upload(img, auth)
+		expectStatus(t, up, http.StatusCreated)
+		if r.ExpiresAt != nil {
+			t.Fatalf("apoiador devia ter expires_at null, veio %v", *r.ExpiresAt)
+		}
+		kept = append(kept, r)
+	}
+	up, r := e.upload(img, auth)
+	expectStatus(t, up, http.StatusInsufficientStorage)
+	if r.Error != "quota_exceeded" {
+		t.Fatalf("erro = %+v", r)
+	}
+
+	// enche o orçamento com anônimos: só eles são despejados
+	for range 10 {
+		up, _ := e.upload(img, nil)
+		expectStatus(t, up, http.StatusCreated)
+	}
+	e.jan.Sweep(t.Context())
+	for _, k := range kept {
+		expectStatus(t, e.do("GET", path(k.URL), nil, nil), http.StatusOK)
+	}
+
+	// apagar um arquivo libera a cota
+	expectStatus(t, e.do("DELETE", "/v1/files/"+kept[0].ID, nil, map[string]string{"X-Delete-Token": kept[0].DeleteToken}), http.StatusNoContent)
+	up, _ = e.upload(img, auth)
+	expectStatus(t, up, http.StatusCreated)
+
+	// listagem mostra o uso
+	list := e.do("GET", "/v1/admin/keys", nil, admin)
+	expectStatus(t, list, http.StatusOK)
+	for _, k := range decodeJSON(t, list.Body)["keys"].([]any) {
+		km := k.(map[string]any)
+		if km["id"] == keyID && (km["sponsor"] != true || km["used_bytes"] != float64(2*size)) {
+			t.Fatalf("listagem do apoiador = %v", km)
 		}
 	}
 }

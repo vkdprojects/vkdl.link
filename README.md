@@ -8,7 +8,7 @@ dos envios do [Recortei](https://github.com/FabioHAraujo/Recortei).
 - Só imagens rasterizadas: **PNG, JPEG, GIF e WebP**, identificadas pelos bytes
   do arquivo (nunca pelo nome ou Content-Type). SVG e qualquer outra coisa são recusados.
 - Sem IP guardado: logs e banco só têm um HMAC do IP.
-- Um único binário Go + SQLite. As imagens ficam no disco ou, opcionalmente,
+- Um único binário Go + PostgreSQL. As imagens ficam no disco ou, opcionalmente,
   num bucket compatível com S3 (AWS, iDrive e2, MinIO, Garage...).
 
 ## Retenção: por quanto tempo a imagem fica?
@@ -23,6 +23,11 @@ primeiro. Nunca prometemos um tempo.
 para sempre). Um arquivo enviado com chave não é despejado até `expires_at`;
 depois disso ele entra na fila de despejo como qualquer anônimo (mais antigos
 primeiro). Envios com chave também têm um limite de taxa maior.
+
+**Chaves de apoiador** (`sponsor`) guardam os arquivos para sempre, até uma cota
+(`quota_bytes`, padrão 200 GB). Os arquivos delas nunca são despejados; quando
+a cota acaba, novos envios recebem `507 quota_exceeded` (nada é apagado para
+abrir espaço) até que o dono apague arquivos com o `delete_token`.
 
 Quem tem o `delete_token` de um arquivo pode apagá-lo. O administrador pode
 apagar qualquer arquivo (pedidos de remoção, LGPD).
@@ -72,7 +77,7 @@ revogada devolve `401` (o envio **não** vira anônimo em silêncio).
 | 413 | arquivo maior que `VKDL_MAX_UPLOAD` |
 | 415 | não é PNG, JPEG, GIF ou WebP |
 | 429 | limite de envios por minuto (veja `Retry-After`) |
-| 507 | sem espaço e nada que possa ser despejado |
+| 507 | `storage_full`: sem espaço e nada que possa ser despejado; `quota_exceeded`: a chave atingiu a cota |
 
 ### Baixar
 
@@ -105,7 +110,10 @@ ADM="Authorization: Bearer $VKDL_ADMIN_TOKEN"
 # criar chave (o segredo "key" aparece só nesta resposta)
 curl -H "$ADM" -d '{"name":"cliente X","retention_days":30}' https://vkdl.link/v1/admin/keys
 
-# listar (sem segredos) e revogar
+# chave de apoiador: para sempre, até 200 GB (ou outra cota com "quota_bytes")
+curl -H "$ADM" -d '{"name":"apoiador X","sponsor":true}' https://vkdl.link/v1/admin/keys
+
+# listar (sem segredos, com sponsor/quota_bytes/used_bytes) e revogar
 curl -H "$ADM" https://vkdl.link/v1/admin/keys
 curl -H "$ADM" -X DELETE https://vkdl.link/v1/admin/keys/<id>
 
@@ -131,9 +139,11 @@ Tudo por variáveis de ambiente:
 |---|---|---|
 | `VKDL_LISTEN` | `:8080` | endereço de escuta |
 | `VKDL_BASE_URL` | `http://localhost:8080` | origem pública usada para montar os links (produção: `https://vkdl.link`) |
-| `VKDL_DATA_DIR` | `./data` (no container: `/data`) | SQLite, temporários de envio, (com `fs`) os arquivos e (com `s3`) os que ainda esperam o envio ao bucket |
+| `VKDL_DATABASE_URL` | — (obrigatória) | PostgreSQL dos metadados: `postgres://usuario:senha@host:5432/banco` (aceita `?sslmode=...`). O schema é criado e migrado no boot |
+| `VKDL_IMPORT_SQLITE` | — | caminho de um `vkdl.db` das versões com SQLite; no boot, copia o que ainda não estiver no PostgreSQL (veja [Migrando do SQLite](#migrando-do-sqlite)) |
+| `VKDL_DATA_DIR` | `./data` (no container: `/data`) | temporários de envio, (com `fs`) os arquivos e (com `s3`) os que ainda esperam o envio ao bucket |
 | `VKDL_STORAGE` | `s3` se `S3_BUCKET` estiver definido, senão `fs` | onde ficam as imagens; veja [Armazenamento](#armazenamento-disco-ou-s3) |
-| `VKDL_MAX_STORAGE` | `10GB` | orçamento total de bytes (aceita KB/MB/GB/TB, base 1024; `0` desliga) |
+| `VKDL_MAX_STORAGE` | `800GB` | orçamento total de bytes (aceita KB/MB/GB/TB, base 1024; `0` desliga) |
 | `VKDL_MIN_FREE_DISK` | `1GB` | só com `fs`: despeja quando o espaço livre do volume cai abaixo disso (`0` desliga) |
 | `VKDL_MAX_UPLOAD` | `20MB` | tamanho máximo de um envio |
 | `VKDL_PENDING_MAX` | `512MB` | só com `s3`: quanto pode esperar no disco o envio ao bucket; veja [Envio ao bucket em segundo plano](#envio-ao-bucket-em-segundo-plano) (`0` = responder só depois de gravar no bucket) |
@@ -163,8 +173,8 @@ trocar o segredo só muda os hashes de IP.
 
 ## Armazenamento: disco ou S3
 
-Os **metadados** (arquivos, chaves de API) ficam sempre no SQLite em
-`VKDL_DATA_DIR/vkdl.db`, e os envios passam por `VKDL_DATA_DIR/tmp` antes de
+Os **metadados** (arquivos, chaves de API) ficam no PostgreSQL de
+`VKDL_DATABASE_URL`, e os envios passam por `VKDL_DATA_DIR/tmp` antes de
 irem para o destino (com S3, também por `VKDL_DATA_DIR/pending`; veja abaixo).
 Por isso `/data` continua precisando de um volume persistente mesmo com S3. Já as **imagens** podem ficar em dois lugares:
 
@@ -241,9 +251,21 @@ S3_KEY_SECRET=...
 `/data/files` para dentro do prefixo do bucket mantendo os caminhos (ex.:
 `rclone copy /data/files remoto:bucket/prefixo` ou
 `aws s3 sync /data/files s3://bucket/prefixo --endpoint-url https://...`), defina
-as variáveis `S3_*` e suba de novo com o mesmo `/data` (o banco continua lá).
+as variáveis `S3_*` e suba de novo com o mesmo banco.
 Linhas cujo arquivo não foi copiado são removidas na reconciliação do boot;
 depois de conferir, `/data/files` pode ser apagado.
+
+### Migrando do SQLite
+
+Até a versão com SQLite, os metadados ficavam em `VKDL_DATA_DIR/vkdl.db`. Para
+levar tudo ao PostgreSQL, suba a versão nova com `VKDL_DATABASE_URL` e
+`VKDL_IMPORT_SQLITE=/data/vkdl.db`. A importação roda antes da reconciliação e
+só insere ids que ainda não existem, então pode rodar mais de uma vez: num deploy
+sem parada, reinicie o servidor depois que a instância antiga sair para trazer
+os envios que ela gravou no meio do caminho. Confira no log a linha
+`SQLite importado` e depois remova `VKDL_IMPORT_SQLITE` (com ela definida, um
+arquivo apagado no PostgreSQL voltaria a ser importado no próximo boot e só
+sumiria na reconciliação). O `vkdl.db` pode ser guardado como backup.
 
 ### Envio ao bucket em segundo plano
 
@@ -280,6 +302,7 @@ fica gravado.
 docker build -t vkdl .
 docker volume create vkdl-data
 docker run -d --name vkdl -p 8080:8080 -v vkdl-data:/data \
+  -e VKDL_DATABASE_URL=postgres://vkdl:senha@postgres:5432/vkdl \
   -e VKDL_BASE_URL=https://img.exemplo.com \
   -e VKDL_SECRET="$(openssl rand -hex 32)" \
   -e VKDL_ADMIN_TOKEN="$(openssl rand -hex 32)" \
@@ -292,12 +315,14 @@ e já traz `/data` com o dono certo, então um volume nomeado novo funciona sem
 servidor termina as requisições em andamento antes de sair.
 
 Com S3, acrescente as variáveis `S3_*` (por exemplo com `--env-file`); o
-volume em `/data` continua necessário para o banco.
+volume em `/data` continua necessário para os temporários e a fila de envio.
 
-No Coolify: aplicação a partir do repositório usando o `Dockerfile`, porta
-`8080`, volume persistente em `/data`, healthcheck em `/healthz` e as variáveis
-acima (pelo menos `VKDL_BASE_URL`, `VKDL_SECRET` e `VKDL_ADMIN_TOKEN`, mais as
-`S3_*` se for usar S3).
+No Coolify: um PostgreSQL pelo próprio Coolify (*New Resource → Database →
+PostgreSQL*, no mesmo servidor e projeto, com backups agendados) e a aplicação a
+partir do repositório usando o `Dockerfile`, porta `8080`, volume persistente em
+`/data`, healthcheck em `/healthz` e as variáveis acima (pelo menos
+`VKDL_DATABASE_URL` com a *Postgres URL (internal)* do banco, `VKDL_BASE_URL`,
+`VKDL_SECRET` e `VKDL_ADMIN_TOKEN`, mais as `S3_*` se for usar S3).
 
 ### Restringindo a origem à Cloudflare (opcional)
 
@@ -340,15 +365,19 @@ despejados por falta de espaço não são purgados.
 
 ```sh
 go build -o vkdl ./cmd/vkdl
-VKDL_BASE_URL=http://localhost:8080 ./vkdl
+VKDL_DATABASE_URL=postgres://vkdl:senha@localhost:5432/vkdl VKDL_BASE_URL=http://localhost:8080 ./vkdl
 ```
 
 ## Desenvolvimento
 
 ```sh
 go vet ./...
-go test ./...
+VKDL_TEST_DATABASE_URL='postgres://postgres:senha@127.0.0.1:5432/vkdl_test?sslmode=disable' go test ./...
 ```
+
+Os testes que usam banco precisam de um PostgreSQL em `VKDL_TEST_DATABASE_URL`;
+cada teste cria um schema próprio e o apaga no fim. Sem a variável eles são
+pulados.
 
 O teste de integração do S3 só roda com `VKDL_TEST_S3=1` e usa as mesmas
 variáveis `S3_*` do servidor. Ele grava tudo num subprefixo aleatório
@@ -365,7 +394,7 @@ Estrutura:
 ```
 cmd/vkdl/            main: configuração, boot, desligamento gracioso
 internal/config/     variáveis de ambiente e tamanhos ("20MB")
-internal/db/         SQLite (modernc.org/sqlite, sem CGO): arquivos e chaves
+internal/db/         PostgreSQL (pgx): arquivos, chaves, migrações e importação do SQLite antigo
 internal/store/      armazenamento (interface; em disco e em S3 com minio-go)
 internal/janitor/    despejo por orçamento/disco e reconciliação no boot (linhas e objetos órfãos)
 internal/ratelimit/  limite de envios por minuto

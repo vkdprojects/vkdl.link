@@ -53,11 +53,19 @@ func run(log *slog.Logger) error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 	defer stop()
 
-	database, err := db.Open(filepath.Join(cfg.DataDir, "vkdl.db"))
+	if cfg.DatabaseURL == "" {
+		return errors.New("VKDL_DATABASE_URL é obrigatória (postgres://usuario:senha@host:5432/banco)")
+	}
+	database, err := db.Open(ctx, cfg.DatabaseURL)
 	if err != nil {
 		return err
 	}
 	defer database.Close()
+	if cfg.ImportSQLite != "" {
+		if err := importSQLite(ctx, log, database, cfg.ImportSQLite); err != nil {
+			return err
+		}
+	}
 
 	jan := &janitor.Janitor{
 		DB:         database,
@@ -200,6 +208,24 @@ func openS3(ctx context.Context, c config.S3) (*store.S3, error) {
 		return nil, fmt.Errorf("bucket S3 inacessível (confira S3_ENDPOINT, S3_REGION, S3_BUCKET e as credenciais): %w", err)
 	}
 	return s3, nil
+}
+
+// importSQLite copia o banco SQLite das versões anteriores para o
+// PostgreSQL. Roda antes da reconciliação: sem as linhas importadas, os
+// arquivos do bucket pareceriam órfãos. Arquivo ausente não é erro (a
+// variável pode ficar definida depois da migração), mas é avisado.
+func importSQLite(ctx context.Context, log *slog.Logger, database *db.DB, path string) error {
+	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
+		log.Warn("VKDL_IMPORT_SQLITE: arquivo não existe; nada importado", "path", path)
+		return nil
+	}
+	r, err := database.ImportSQLite(ctx, path)
+	if err != nil {
+		return fmt.Errorf("importando %s: %w", path, err)
+	}
+	log.Info("SQLite importado para o PostgreSQL (pode remover VKDL_IMPORT_SQLITE)", "path", path,
+		"keys", r.Keys, "new_keys", r.NewKeys, "files", r.Files, "new_files", r.NewFiles)
+	return nil
 }
 
 // cleanSpool apaga envios temporários deixados por um processo que morreu no meio.

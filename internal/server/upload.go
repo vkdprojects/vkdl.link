@@ -33,6 +33,9 @@ var (
 	// errStorageTimeout indica que o armazenamento não terminou o envio (ou a
 	// trava do janitor não ficou livre) dentro do prazo.
 	errStorageTimeout = errors.New("o armazenamento não respondeu a tempo")
+
+	// errQuotaExceeded indica que o envio passaria da cota da chave de API.
+	errQuotaExceeded = errors.New("cota da chave de API esgotada")
 )
 
 // Prazos da gravação de um envio. O WriteTimeout do http.Server (120 s) conta
@@ -161,21 +164,41 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 		IPHash:          ipHashFrom(r),
 		CreatedAt:       now,
 	}
+	var quota int64
 	if key != nil {
 		f.APIKeyID = key.ID
+		quota = key.QuotaBytes
 		if key.RetentionDays > 0 {
 			exp := now.Add(time.Duration(key.RetentionDays) * 24 * time.Hour)
 			f.ExpiresAt = &exp
 		}
 	}
 
-	err = s.commit(ctx, &f, sp.path)
+	// confere a cota antes de levar os bytes ao armazenamento (no S3 isso
+	// poupa o envio); commit confere de novo com a trava, que é o que vale
+	if quota > 0 {
+		used, err := s.db.KeyBytes(ctx, f.APIKeyID)
+		if err != nil {
+			s.internal(w, "conferindo cota", err)
+			return
+		}
+		if used+f.Size > quota {
+			s.quotaExceeded(w, f.APIKeyID, used, quota, f.Size)
+			return
+		}
+	}
+
+	err = s.commit(ctx, &f, sp.path, quota)
 	switch {
 	case err == nil:
 	case ctx.Err() != nil:
 		// o cliente desistiu (ou caiu): não há para quem responder, e commit
 		// já desfez o que tinha gravado
 		s.log.Info("envio abandonado pelo cliente", "size", f.Size, "err", err)
+		return
+	case errors.Is(err, errQuotaExceeded):
+		used, _ := s.db.KeyBytes(context.WithoutCancel(ctx), f.APIKeyID)
+		s.quotaExceeded(w, f.APIKeyID, used, quota, f.Size)
 		return
 	case errors.Is(err, janitor.ErrNoSpace):
 		writeError(w, http.StatusInsufficientStorage, "storage_full", "Sem espaço no servidor no momento. Tente mais tarde.")
@@ -205,6 +228,27 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, resp)
 }
 
+// quotaExceeded responde 507 quota_exceeded: a chave já guarda used bytes e o
+// envio de size bytes passaria de quota. Nada é apagado para abrir espaço.
+func (s *Server) quotaExceeded(w http.ResponseWriter, keyID string, used, quota, size int64) {
+	s.log.Info("cota da chave esgotada", "key_id", keyID, "used", used, "quota", quota, "size", size)
+	writeError(w, http.StatusInsufficientStorage, "quota_exceeded",
+		"Esta chave atingiu o limite de armazenamento ("+formatBytes(quota)+"). Apague arquivos antigos para enviar novos.")
+}
+
+// formatBytes escreve n em GB/MB/KB (base 1024) para mensagens de erro.
+func formatBytes(n int64) string {
+	switch {
+	case n >= 1<<30 && n%(1<<30) == 0:
+		return strconv.FormatInt(n>>30, 10) + " GB"
+	case n >= 1<<20 && n%(1<<20) == 0:
+		return strconv.FormatInt(n>>20, 10) + " MB"
+	case n >= 1<<10 && n%(1<<10) == 0:
+		return strconv.FormatInt(n>>10, 10) + " KB"
+	}
+	return strconv.FormatInt(n, 10) + " bytes"
+}
+
 // commit grava o envio: escolhe um id livre, leva o arquivo ao armazenamento
 // e só então, com a trava do janitor, abre espaço e grava a linha.
 //
@@ -219,7 +263,10 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 // Com o store.WriteBack (S3 com VKDL_PENDING_MAX > 0), putFile só move o
 // arquivo para a fila local e volta na hora; o envio ao bucket continua em
 // segundo plano depois da resposta, e até lá o GET serve a cópia local.
-func (s *Server) commit(ctx context.Context, f *db.File, spoolPath string) error {
+//
+// quota > 0 limita a soma dos arquivos da chave f.APIKeyID; a conta é feita
+// com a trava, então envios simultâneos da mesma chave não passam juntos.
+func (s *Server) commit(ctx context.Context, f *db.File, spoolPath string, quota int64) error {
 	id, release, err := s.claimID(ctx)
 	if err != nil {
 		return err
@@ -233,7 +280,18 @@ func (s *Server) commit(ctx context.Context, f *db.File, spoolPath string) error
 	cancel()
 	if err == nil {
 		rctx, cancel := context.WithTimeout(ctx, reserveBudget)
-		err = s.janitor.Reserve(rctx, f.Size, func(ctx context.Context) error { return s.db.InsertFile(ctx, *f) })
+		err = s.janitor.Reserve(rctx, f.Size, func(ctx context.Context) error {
+			if quota > 0 {
+				used, err := s.db.KeyBytes(ctx, f.APIKeyID)
+				if err != nil {
+					return err
+				}
+				if used+f.Size > quota {
+					return errQuotaExceeded
+				}
+			}
+			return s.db.InsertFile(ctx, *f)
+		})
 		err = budgetErr(ctx, rctx, err)
 		cancel()
 	}

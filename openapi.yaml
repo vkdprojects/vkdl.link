@@ -183,6 +183,14 @@ paths:
                   maximum: 36500
                   default: 0
                   description: Retenção garantida em dias; 0 = para sempre.
+                sponsor:
+                  type: boolean
+                  default: false
+                  description: Chave de apoiador. Exige retention_days 0; a cota padrão vira 200 GB.
+                quota_bytes:
+                  type: integer
+                  minimum: 0
+                  description: Soma máxima dos arquivos da chave; 0 = sem limite. Padrão 0, ou 200 GB com sponsor.
       responses:
         "201":
           description: Chave criada. `key` só aparece nesta resposta.
@@ -190,12 +198,14 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [id, name, key, retention_days, created_at]
+                required: [id, name, key, retention_days, sponsor, quota_bytes, created_at]
                 properties:
                   id: { type: string }
                   name: { type: string }
                   key: { type: string, pattern: "^vk_[0-9A-Za-z]{40}$" }
                   retention_days: { type: integer }
+                  sponsor: { type: boolean }
+                  quota_bytes: { type: integer }
                   created_at: { type: string, format: date-time }
         "400": { $ref: "#/components/responses/Error" }
         "401": { $ref: "#/components/responses/Error" }
@@ -305,7 +315,7 @@ components:
           description: null = anônimo (sem garantia) ou chave com retenção para sempre.
     APIKey:
       type: object
-      required: [id, name, retention_days, created_at, revoked_at, active]
+      required: [id, name, retention_days, created_at, revoked_at, active, sponsor, quota_bytes, used_bytes]
       properties:
         id: { type: string }
         name: { type: string }
@@ -313,6 +323,9 @@ components:
         created_at: { type: string, format: date-time }
         revoked_at: { type: [string, "null"], format: date-time }
         active: { type: boolean }
+        sponsor: { type: boolean }
+        quota_bytes: { type: integer, description: "0 = sem limite" }
+        used_bytes: { type: integer }
     Error:
       type: object
       required: [error, message]

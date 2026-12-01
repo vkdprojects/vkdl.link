@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/vkdprojects/vkdl.link/internal/db"
+	"github.com/vkdprojects/vkdl.link/internal/db/dbtest"
 	"github.com/vkdprojects/vkdl.link/internal/janitor"
 	"github.com/vkdprojects/vkdl.link/internal/store"
 )
@@ -70,11 +71,7 @@ func newEnv(t *testing.T, opts ...envOpt) *env {
 func newEnvWith(t *testing.T, srvCfg func(*http.Server), opts ...envOpt) *env {
 	t.Helper()
 	dir := t.TempDir()
-	d, err := db.Open(filepath.Join(dir, "vkdl.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { d.Close() })
+	d := dbtest.Open(t)
 	st, _ := store.NewFS(filepath.Join(dir, "files"))
 	spool := filepath.Join(dir, "tmp")
 	if err := os.MkdirAll(spool, 0o755); err != nil {

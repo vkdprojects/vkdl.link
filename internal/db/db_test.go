@@ -2,15 +2,18 @@ package db
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/vkdprojects/vkdl.link/internal/db/dbschema"
 )
 
 func openTest(t *testing.T) *DB {
 	t.Helper()
-	d, err := Open(filepath.Join(t.TempDir(), "vkdl.db"))
+	d, err := Open(context.Background(), dbschema.URL(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -168,6 +171,119 @@ func TestEvictableBytesUpTo(t *testing.T) {
 	for need, want := range map[int64]int64{0: 0, 1: 10, 10: 10, 11: 30, 31: 70, 500: 70} {
 		if got, err := d.EvictableBytesUpTo(ctx, now, need); err != nil || got != want {
 			t.Errorf("EvictableBytesUpTo(%d) = %d, %v; quero %d", need, got, err, want)
+		}
+	}
+}
+
+// Um banco SQLite das versões anteriores (v1, sem sponsor/quota_bytes) é
+// copiado inteiro; importar de novo só traz o que faltar.
+func TestImportSQLite(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "vkdl.db")
+	old, err := sql.Open("sqlite", "file:"+path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = old.Exec(`CREATE TABLE api_keys (
+		id TEXT PRIMARY KEY, name TEXT NOT NULL, key_hash TEXT NOT NULL UNIQUE,
+		retention_days INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, revoked_at INTEGER);
+		CREATE TABLE files (id TEXT PRIMARY KEY, ext TEXT NOT NULL, mime TEXT NOT NULL, size INTEGER NOT NULL,
+		sha256 TEXT NOT NULL, delete_token_hash TEXT NOT NULL, api_key_id TEXT REFERENCES api_keys(id),
+		ip_hash TEXT, created_at INTEGER NOT NULL, expires_at INTEGER);
+		INSERT INTO api_keys VALUES ('key000000001', 'antiga', 'h1', 30, 1700000000000, 1700000001000);
+		INSERT INTO files VALUES ('aaaaaaa1', 'png', 'image/png', 100, 's', 'd', NULL, 'ip', 1700000000123, NULL);
+		INSERT INTO files VALUES ('aaaaaaa2', 'jpg', 'image/jpeg', 50, 's', 'd', 'key000000001', NULL, 1700000000456, 1702592000456);
+		PRAGMA user_version = 1;`)
+	if err != nil {
+		old.Close()
+		t.Fatal(err)
+	}
+	d := openTest(t)
+	r, err := d.ImportSQLite(ctx, path)
+	if err != nil || r != (ImportResult{Keys: 1, Files: 2, NewKeys: 1, NewFiles: 2}) {
+		t.Fatalf("import = %+v, %v", r, err)
+	}
+	k, err := d.KeyByHash(ctx, "h1")
+	if err != nil || k.Name != "antiga" || k.RetentionDays != 30 || k.Sponsor || k.QuotaBytes != 0 ||
+		k.CreatedAt.UnixMilli() != 1700000000000 || k.RevokedAt == nil || k.RevokedAt.UnixMilli() != 1700000001000 {
+		t.Fatalf("chave importada = %+v, %v", k, err)
+	}
+	f, err := d.GetFile(ctx, "aaaaaaa2")
+	if err != nil || f.APIKeyID != "key000000001" || f.IPHash != "" || f.Size != 50 ||
+		f.CreatedAt.UnixMilli() != 1700000000456 || f.ExpiresAt == nil || f.ExpiresAt.UnixMilli() != 1702592000456 {
+		t.Fatalf("arquivo importado = %+v, %v", f, err)
+	}
+	if f, _ := d.GetFile(ctx, "aaaaaaa1"); f.APIKeyID != "" || f.IPHash != "ip" || f.ExpiresAt != nil {
+		t.Fatalf("arquivo anônimo importado = %+v", f)
+	}
+
+	// a instância antiga gravou mais um envio; importar de novo só traz ele
+	if _, err := old.Exec(`INSERT INTO files VALUES ('aaaaaaa3', 'gif', 'image/gif', 7, 's', 'd', NULL, NULL, 1700000000789, NULL)`); err != nil {
+		t.Fatal(err)
+	}
+	old.Close()
+	r, err = d.ImportSQLite(ctx, path)
+	if err != nil || r != (ImportResult{Keys: 1, Files: 3, NewKeys: 0, NewFiles: 1}) {
+		t.Fatalf("reimport = %+v, %v", r, err)
+	}
+	if n, _ := d.TotalBytes(ctx); n != 157 {
+		t.Fatalf("total após reimport = %d", n)
+	}
+}
+
+// Abrir de novo um banco já migrado não reaplica nada.
+func TestReopen(t *testing.T) {
+	url := dbschema.URL(t)
+	for range 2 {
+		d, err := Open(context.Background(), url)
+		if err != nil {
+			t.Fatal(err)
+		}
+		d.Close()
+	}
+}
+
+func TestKeyUsage(t *testing.T) {
+	ctx := context.Background()
+	d := openTest(t)
+	now := time.Now()
+	sp := APIKey{ID: "key000000001", Name: "apoiador", KeyHash: "h1", CreatedAt: now, Sponsor: true, QuotaBytes: 200 << 30}
+	other := APIKey{ID: "key000000002", Name: "outra", KeyHash: "h2", CreatedAt: now}
+	for _, k := range []APIKey{sp, other} {
+		if err := d.CreateKey(ctx, k); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got, _ := d.KeyByHash(ctx, "h1"); !got.Sponsor || got.QuotaBytes != 200<<30 {
+		t.Fatalf("sponsor/quota não gravados: %+v", got)
+	}
+	for i, f := range []File{
+		{ID: "aaaaaaa1", Size: 100, APIKeyID: sp.ID},
+		{ID: "aaaaaaa2", Size: 50, APIKeyID: sp.ID},
+		{ID: "aaaaaaa3", Size: 7, APIKeyID: other.ID},
+		{ID: "aaaaaaa4", Size: 1000},
+	} {
+		f.Ext, f.MIME, f.SHA256, f.DeleteTokenHash = "png", "image/png", "x", "t"
+		f.CreatedAt = now.Add(time.Duration(i) * time.Second)
+		if err := d.InsertFile(ctx, f); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n, err := d.KeyBytes(ctx, sp.ID); err != nil || n != 150 {
+		t.Fatalf("KeyBytes = %d, %v", n, err)
+	}
+	if n, err := d.KeyBytes(ctx, "semarquivos"); err != nil || n != 0 {
+		t.Fatalf("KeyBytes sem arquivos = %d, %v", n, err)
+	}
+	u, err := d.KeysUsage(ctx)
+	if err != nil || len(u) != 2 || u[sp.ID] != 150 || u[other.ID] != 7 {
+		t.Fatalf("KeysUsage = %v, %v", u, err)
+	}
+	// arquivo de apoiador (retenção para sempre) nunca é despejável
+	ev, _ := d.OldestEvictable(ctx, now.Add(100*365*24*time.Hour), 10)
+	for _, f := range ev {
+		if f.APIKeyID == sp.ID || f.APIKeyID == other.ID {
+			t.Fatalf("arquivo de chave para sempre ficou despejável: %+v", f)
 		}
 	}
 }

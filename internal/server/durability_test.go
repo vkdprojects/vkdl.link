@@ -56,7 +56,7 @@ func TestCommitStoresFileBeforeRowWithoutLock(t *testing.T) {
 	ost := &orderStore{FS: e.st, db: e.db, jan: e.jan}
 	s := New(Options{SpoolDir: e.spool}, e.db, ost, e.jan)
 	f := db.File{Ext: "png", MIME: "image/png", Size: int64(len(pngBytes(t))), SHA256: "s", DeleteTokenHash: "d", CreatedAt: time.Now()}
-	if err := s.commit(context.Background(), &f, spoolFile(t, e.spool)); err != nil {
+	if err := s.commit(context.Background(), &f, spoolFile(t, e.spool), 0); err != nil {
 		t.Fatal(err)
 	}
 	if ost.rowAtAdopt {
@@ -79,7 +79,7 @@ func TestCommitRollsBackRowWhenFileFails(t *testing.T) {
 	ost := &orderStore{FS: e.st, db: e.db, jan: e.jan, fail: boom}
 	s := New(Options{SpoolDir: e.spool}, e.db, ost, e.jan)
 	f := db.File{Ext: "png", MIME: "image/png", Size: 10, SHA256: "s", DeleteTokenHash: "d", CreatedAt: time.Now()}
-	if err := s.commit(context.Background(), &f, spoolFile(t, e.spool)); !errors.Is(err, boom) {
+	if err := s.commit(context.Background(), &f, spoolFile(t, e.spool), 0); !errors.Is(err, boom) {
 		t.Fatalf("commit = %v", err)
 	}
 	if ok, _ := e.db.FileExists(context.Background(), f.ID); ok {

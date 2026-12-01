@@ -16,6 +16,8 @@ type Config struct {
 	Listen             string
 	BaseURL            string
 	DataDir            string
+	DatabaseURL        string // VKDL_DATABASE_URL: postgres://usuario:senha@host:5432/banco; nunca logar
+	ImportSQLite       string // VKDL_IMPORT_SQLITE: banco SQLite antigo a importar no boot (vazio = não importa)
 	MaxStorage         int64
 	MinFreeDisk        int64
 	MaxUpload          int64
@@ -68,6 +70,8 @@ func Load(getenv func(string) string) (Config, error) {
 		Listen:             get("VKDL_LISTEN", ":8080"),
 		BaseURL:            strings.TrimRight(get("VKDL_BASE_URL", "http://localhost:8080"), "/"),
 		DataDir:            get("VKDL_DATA_DIR", "./data"),
+		DatabaseURL:        strings.TrimSpace(getenv("VKDL_DATABASE_URL")),
+		ImportSQLite:       strings.TrimSpace(getenv("VKDL_IMPORT_SQLITE")),
 		AdminToken:         strings.TrimSpace(getenv("VKDL_ADMIN_TOKEN")),
 		TrustedProxyHeader: get("VKDL_TRUSTED_PROXY_HEADER", "CF-Connecting-IP"),
 		CFZoneID:           strings.TrimSpace(getenv("VKDL_CF_ZONE_ID")),
@@ -80,7 +84,7 @@ func Load(getenv func(string) string) (Config, error) {
 	if c.TrustedProxies, err = parsePrefixes(get("VKDL_TRUSTED_PROXIES", CloudflareRanges)); err != nil {
 		return c, fmt.Errorf("VKDL_TRUSTED_PROXIES: %w", err)
 	}
-	if c.MaxStorage, err = ParseSize(get("VKDL_MAX_STORAGE", "10GB")); err != nil {
+	if c.MaxStorage, err = ParseSize(get("VKDL_MAX_STORAGE", "800GB")); err != nil {
 		return c, fmt.Errorf("VKDL_MAX_STORAGE: %w", err)
 	}
 	if c.MinFreeDisk, err = ParseSize(get("VKDL_MIN_FREE_DISK", "1GB")); err != nil {
